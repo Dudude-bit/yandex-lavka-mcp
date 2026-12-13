@@ -53,25 +53,12 @@ _CART_CONFLICT_RETRIES = 3  # re-read + retry on cartVersion 409 (shared-cart co
 # 409 re-read/retry in _cart_mutate.
 _CART_WRITE_LOCK = asyncio.Lock()
 
-# How Lavka's own frontend authenticates its API calls (reverse-engineered
-# 2026-11-22 from lavka.yandex.ru's JS bundle `main.*.desktop.js` and homepage
-# HTML — the previous single-token logic got 401 "[Csrf] Successful blocking"
-# on every POST):
-# - ``X-CSRF-Token`` = the ``authProxyCsrfToken`` from ``__page_props__``,
-#   which always equals the ``lavka__auth-proxy-ct`` cookie. Refreshable via
-#   ``GET /api/v2/csrf_token`` (answers ``{"sk": ...}``) when the server says
-#   the token itself is invalid.
-# - ``X-CSRF-Token-Bff`` = the ``csrfToken`` from ``__page_props__``
-#   (server-rendered per page load; the SPA keeps the first one in memory —
-#   "BFF" here is Backend-For-Frontend, not a token type). Missing header =
-#   "[Csrf] Successful blocking".
-# - ``X-Grocery-Trusted-User`` = ``String(startup.current.featureFlags
-#   .trustedUser)`` (also server-rendered into the homepage); Chrome sends
-#   ``true`` for a normal session.
+# Lavka uses separate anti-CSRF tokens for the auth proxy and the web backend.
 _CSRF_BFF_RE = re.compile(r'"csrfToken"\s*:\s*"([^"]+)"')
 _CSRF_AUTH_PROXY_RE = re.compile(r'"authProxyCsrfToken"\s*:\s*"([^"]+)"')
 _TRUSTED_USER_RE = re.compile(r'"trustedUser"\s*:\s*(true|false)')
-_CSRF_TOKEN_ENDPOINT = "/api/v2/csrf_token"
+_INVALID_SESSION_RE = re.compile(r'"passportInfo"\s*:\s*\{\s*"status"\s*:\s*"INVALID"')
+_PROXY_COOKIE = "lavka__auth-proxy-ct"
 
 
 def _pick(data: dict[str, Any], *keys: str, default: Any = None) -> Any:
@@ -145,12 +132,10 @@ class LavkaClient:
         self._config = config
         self._base_url = resolve_base_url(config.base_url)
         self._client: httpx.AsyncClient | None = None
-        # X-CSRF-Token (== lavka__auth-proxy-ct cookie / authProxyCsrfToken).
         self._csrf_token: str | None = None
-        # X-CSRF-Token-Bff (== __page_props__ csrfToken).
         self._csrf_bff: str | None = None
-        # X-Grocery-Trusted-User ("true"/"false" from startup flags).
         self._trusted_user: str | None = None
+        self._session_invalid = False
 
     async def __aenter__(self) -> "LavkaClient":
         headers = {**_DEFAULT_HEADERS, **self._config.headers}
@@ -159,7 +144,7 @@ class LavkaClient:
             headers=headers,
             cookies=self._config.cookies,
             timeout=httpx.Timeout(20.0),
-            follow_redirects=True,
+            follow_redirects=False,  # Never forward credentials or replay a submit on 307/308.
         )
         return self
 
@@ -209,63 +194,78 @@ class LavkaClient:
             headers["X-Grocery-Trusted-User"] = self._trusted_user
         return headers
 
-    def _parse_homepage_auth(self, html_text: str) -> None:
-        """Pull the CSRF pair + trusted-user flag out of homepage HTML.
+    def _set_proxy_token(self, token: str | None) -> None:
+        """Keep the header and the browser's proxy cookie in sync."""
+        assert self._client is not None
+        cookies = self._client.cookies
+        if not token:
+            # A host-scoped Set-Cookie can coexist with the unscoped config copy.
+            for cookie in cookies.jar:
+                if cookie.name == _PROXY_COOKIE and not cookie.is_expired():
+                    token = cookie.value
+        self._csrf_token = token
+        if token:
+            cookies.delete(_PROXY_COOKIE)
+            cookies.set(_PROXY_COOKIE, token, domain=self._client.base_url.host)
 
-        Mirrors the frontend: ``X-CSRF-Token`` is ``authProxyCsrfToken``
-        (falls back to the ``lavka__auth-proxy-ct`` cookie, which always
-        carries the same value), ``X-CSRF-Token-Bff`` is ``csrfToken``.
-        """
-        match = _CSRF_AUTH_PROXY_RE.search(html_text)
-        if match:
-            self._csrf_token = match.group(1)
-        if not self._csrf_token:
-            cookie_ct = self._config.cookies.get("lavka__auth-proxy-ct")
-            if cookie_ct:
-                self._csrf_token = cookie_ct
-        match = _CSRF_BFF_RE.search(html_text)
-        if match:
-            self._csrf_bff = match.group(1)
-        match = _TRUSTED_USER_RE.search(html_text)
-        if match:
-            self._trusted_user = match.group(1)
+    async def _auth_get(self, path: str) -> httpx.Response:
+        """Fetch a session prerequisite without entering the API retry loop."""
+        assert self._client is not None
+        try:
+            resp = await self._client.get(path, headers=self._lavka_headers() if path != "/" else {})
+        except httpx.HTTPError as exc:
+            raise LavkaApiError("Network error refreshing the Lavka session.") from exc
+        self._check_status(resp, path)
+        return resp
 
     async def _ensure_csrf(self, *, force: bool = False) -> None:
-        """Fetch the anti-CSRF pair from the Lavka homepage if we lack one."""
+        """Read both tokens and the trusted-user flag from the same page load."""
         if self._csrf_token and self._csrf_bff and not force:
             return
-        assert self._client is not None
-        resp = await self._client.get("/")
-        if resp.status_code in (401, 403):
-            raise LavkaAuthError(
-                f"Lavka session is not authorized (HTTP {resp.status_code}). "
-                "Re-capture your Yandex cookies."
-            )
-        self._parse_homepage_auth(resp.text)
+        page = (await self._auth_get("/")).text
+        proxy = _CSRF_AUTH_PROXY_RE.search(page)
+        bff = _CSRF_BFF_RE.search(page)
+        trusted = _TRUSTED_USER_RE.search(page)
+        self._set_proxy_token(proxy.group(1) if proxy else None)
+        self._csrf_bff = bff.group(1) if bff else None
+        self._trusted_user = trusted.group(1) if trusted else None
+        self._session_invalid = bool(_INVALID_SESSION_RE.search(page))
 
     async def _refresh_auth_proxy_token(self) -> None:
-        """Refresh ``X-CSRF-Token`` via the csrf_token endpoint (browser parity).
+        """Refresh the proxy token only when Lavka explicitly rejects it."""
+        resp = await self._auth_get("/api/v2/csrf_token")
+        sk = _dig(self._json_response(resp, "csrf_token"), "sk")
+        if not isinstance(sk, str) or not sk.strip():
+            raise LavkaApiError("Invalid CSRF token response.")
+        self._set_proxy_token(sk)
 
-        The frontend's ``gP`` does ``GET /api/v2/csrf_token`` and takes ``sk``.
-        Used when the server reports the token itself invalid.
-        """
-        assert self._client is not None
-        resp = await self._client.get(
-            _CSRF_TOKEN_ENDPOINT, headers=self._lavka_headers()
-        )
-        if resp.status_code in (401, 403):
+    def _check_status(self, resp: httpx.Response, name: str) -> None:
+        """Report a signed-out history page as such, even though it returns 404."""
+        if resp.status_code in (401, 403) or (
+            resp.status_code == 404 and self._session_invalid and name in ("order_history", "order_detail")
+        ):
             raise LavkaAuthError(
                 f"Lavka session is not authorized (HTTP {resp.status_code}). "
                 "Re-capture your Yandex cookies."
             )
+        if not resp.is_success:
+            raise LavkaApiError(
+                f"Lavka API error on {name}: HTTP {resp.status_code}", status=resp.status_code
+            )
+
+    @staticmethod
+    def _json_response(resp: httpx.Response, name: str) -> Any:
+        """Keep upstream bodies private and distinguish captcha pages from data."""
         try:
             data = resp.json()
         except ValueError as exc:
-            raise LavkaApiError("Non-JSON response from csrf_token.") from exc
-        sk = data.get("sk") if isinstance(data, dict) else None
-        if not sk or not isinstance(sk, str):
-            raise LavkaApiError("Invalid CSRF token response.")
-        self._csrf_token = sk
+            raise LavkaApiError(f"Non-JSON response from {name}.") from exc
+        if _dig(data, "type") == "captcha":
+            raise LavkaApiError(
+                f"Yandex anti-bot returned a captcha instead of data on {name}. "
+                "Complete the captcha on the server's network (see README)."
+            )
+        return data
 
     async def _call(
         self,
@@ -297,7 +297,7 @@ class LavkaClient:
         # response on a retried request could submit the order twice.
         max_retries = _MAX_RETRIES if retry else 0
         await self._ensure_csrf()
-        csrf_refresh_step = 0
+        csrf_refreshed = False
         attempt = 0
         while True:
             try:
@@ -311,57 +311,25 @@ class LavkaClient:
                     continue
                 raise LavkaApiError(f"Network error calling {name}: {exc}") from exc
 
-            if resp.status_code in (401, 403):
-                # A stale CSRF pair also shows up as 401/403 — refresh and retry
-                # before concluding the session itself is dead. Doesn't use up a
-                # retry, and is safe even for non-retry calls: the request was
-                # rejected, so it never took effect. First re-fetch the homepage
-                # (fresh BFF pair, fixes "[Csrf] Successful blocking"), then the
-                # csrf_token endpoint (fresh X-CSRF-Token, fixes "Invalid
-                # token"), mirroring the frontend's gS/gP retry.
-                if csrf_refresh_step == 0:
-                    csrf_refresh_step = 1
+            if resp.status_code in (401, 403) and not csrf_refreshed and name != "order_create":
+                csrf_refreshed = True
+                try:
+                    error = resp.json()
+                except ValueError:
+                    error = {}
+                if (_dig(error, "code") == "INVALID_CSRF_TOKEN"
+                        or _dig(error, "data", "code") == "INVALID_CSRF_TOKEN"
+                        or _dig(error, "data", "message") == "[Csrf] Invalid token"):
+                    await self._refresh_auth_proxy_token()
+                else:
                     await self._ensure_csrf(force=True)
-                    continue
-                if csrf_refresh_step == 1:
-                    csrf_refresh_step = 2
-                    try:
-                        await self._refresh_auth_proxy_token()
-                    except Exception:  # noqa: BLE001 - refresh failed; the
-                        # original request already failed twice with 401/403,
-                        # so conclude the session is dead below.
-                        pass
-                    else:
-                        continue
-                raise LavkaAuthError(
-                    f"Lavka session is not authorized (HTTP {resp.status_code}). "
-                    "Re-capture your Yandex cookies."
-                )
+                continue
             if resp.status_code >= 500 and attempt < max_retries:
                 attempt += 1
                 await asyncio.sleep(_RETRY_BACKOFF_SECONDS * attempt)
                 continue
-            if resp.status_code >= 400:
-                # Keep the upstream body server-side; don't echo it to the caller.
-                raise LavkaApiError(
-                    f"Lavka API error on {name}: HTTP {resp.status_code}",
-                    status=resp.status_code,
-                )
-            try:
-                data = resp.json()
-            except ValueError as exc:
-                raise LavkaApiError(f"Non-JSON response from {name}.") from exc
-            # Yandex anti-bot answers 200 with a captcha instead of data. It is
-            # decided by the caller's IP (same cookies work from another network).
-            if isinstance(data, dict) and data.get("type") == "captcha":
-                raise LavkaApiError(
-                    f"Yandex anti-bot returned a captcha instead of data on {name}: "
-                    "Lavka is refusing requests from this server's IP address (cookies are "
-                    "fine; retrying won't help). Fix: solve the captcha once through this IP "
-                    "with scripts/solve_captcha.py and set the `spravka` it prints as "
-                    "YANDEX_LAVKA_MCP_SPRAVKA."
-                )
-            return data
+            self._check_status(resp, name)
+            return self._json_response(resp, name)
 
     # -- trimming ----------------------------------------------------------
 
@@ -556,40 +524,38 @@ class LavkaClient:
         }
 
     @staticmethod
-    def _composition(product: dict[str, Any]) -> str:
-        """Full ingredient list: the «Полный состав» block, else the AI short one."""
-        full = ""
-        short = ""
+    def _product_details(product: dict[str, Any]) -> dict[str, Any]:
+        """Keep full ingredients distinct from Lavka's generated summary."""
+        full = short = ""
+        descriptions = {}
         blocks = product.get("descriptionBlocks")
-        for b in blocks if isinstance(blocks, list) else []:
-            if not isinstance(b, dict):
+        for block in blocks if isinstance(blocks, list) else []:
+            if not isinstance(block, dict):
                 continue
-            if (
-                str(b.get("title") or "").strip() == "Полный состав"
-                and isinstance(b.get("value"), str)
-                and b["value"].strip()
-            ):
-                full = b["value"].strip()
-            if b.get("type") == "aiIngredients":
-                for it in b.get("items") or []:
-                    if isinstance(it, dict) and it.get("text"):
-                        short = str(it["text"]).strip()
+            if block.get("type") == "aiIngredients":
+                items = block.get("items")
+                for item in items if isinstance(items, list) else []:
+                    text = _dig(item, "text")
+                    if isinstance(text, str) and text.strip():
+                        short = _clean_text(text).strip()
                         break
-        return full or short or ""
-
-    @staticmethod
-    def _description_blocks(product: dict[str, Any]) -> dict[str, str]:
-        """Named text blocks from the card: shelf life, producer, brand, ..."""
-        out: dict[str, str] = {}
-        blocks = product.get("descriptionBlocks")
-        for b in blocks if isinstance(blocks, list) else []:
-            if not isinstance(b, dict) or b.get("type") != "text":
                 continue
-            title = str(b.get("title") or "").strip()
-            value = b.get("value")
-            if title and title != "Полный состав" and isinstance(value, str) and value.strip():
-                out[title] = value.strip()
-        return out
+            title = _clean_text(block.get("title")).strip()
+            value = block.get("value")
+            if not isinstance(value, str) or not (value := _clean_text(value).strip()):
+                continue
+            attrs = block.get("attributes")
+            if title == "Полный состав" or (isinstance(attrs, list) and "ingredientsLoc" in attrs):
+                full = value
+            elif title and block.get("type") == "text":
+                descriptions[title] = value
+        allergens = _dig(product, "options", "attributes", "mainAllergens")
+        return {
+            "composition": full or short,
+            "composition_source": "full" if full else "ai_summary" if short else None,
+            "description_blocks": descriptions,
+            "allergens": allergens if isinstance(allergens, list) else None,
+        }
 
     async def get_product(self, ref: str) -> dict[str, Any]:
         body = {
@@ -606,10 +572,7 @@ class LavkaClient:
         detail = self._trim_product(product)
         detail["description"] = _pick(product, "description", "longTitle", default="")
         detail["brand"] = _pick(product, "brand", default="")
-        detail["composition"] = self._composition(product)
-        detail["description_blocks"] = self._description_blocks(product)
-        attrs = _dig(product, "options", "attributes") or {}
-        detail["allergens"] = list(attrs.get("mainAllergens") or [])
+        detail.update(self._product_details(product))
         detail["nutrition"] = self._nutrition(product)
         return detail
 
@@ -1245,27 +1208,31 @@ class LavkaClient:
     @staticmethod
     def _trim_order_item(p: dict[str, Any]) -> dict[str, Any]:
         """One order line in the shape shared by order_history and get_order."""
+        quantity = _pick(p, "count", "quantity", default=1)
+        price = _to_amount(_pick(p, "cost", "price", "fullPrice"))
+        total = _to_amount(p.get("totalPrice"))
+        count = _to_amount(quantity)
+        if total is None and price is not None and count is not None:
+            total = round(price * count, 2)
         return {
             "id": _pick(p, "productId", "positionId", "id"),
             "title": _clean_text(_pick(p, "name", "title")),
-            "quantity": _pick(p, "count", "quantity", default=1),
-            "price": _to_amount(_pick(p, "cost", "fullPrice", "price")),
-            "total": _to_amount(_pick(p, "totalPrice", "cost")),
+            "quantity": quantity,
+            "price": price,
+            "total": total,
             "type": _pick(p, "type"),
         }
 
     @staticmethod
-    def _trim_order(order: dict[str, Any]) -> dict[str, Any]:
-        """The summary fields shared by the history list and one order's detail.
-
-        Shapes: the live ``POST order-log/v1/retrieve`` order is flat
-        (``orderId``/``shortOrderId``/``status``/``createdAt`` on top level,
-        address in ``destinations[0].shortText``, lines in
-        ``calculation.items``); the old ``deliveryInfo`` wrapper is still
-        accepted so config-endpoint overrides keep working.
-        """
+    def _trim_order(order: dict[str, Any], *, detail: bool = False) -> dict[str, Any]:
+        """Normalize both flat order-log entries and legacy deliveryInfo/positions."""
         info = _dig(order, "deliveryInfo") or order
         calc = _dig(order, "calculation") or _dig(info, "calculation") or {}
+        if not isinstance(info, dict) or not isinstance(calc, dict):
+            raise LavkaApiError("Invalid order details from Lavka.")
+        order_id = _pick(info, "orderId", "id")
+        if not isinstance(order_id, str) or not order_id.strip():
+            raise LavkaApiError("Missing order id in the Lavka response.")
         status = _pick(info, "status", "state")
         created_at = _pick(info, "createdAt", "created_at", "date")
         date = _pick(info, "date")
@@ -1279,18 +1246,21 @@ class LavkaClient:
         raw_items = _dig(calc, "items")
         if raw_items is None:
             raw_items = _dig(order, "positions") or _dig(info, "positions") or []
-        items = [LavkaClient._trim_order_item(p) for p in raw_items if isinstance(p, dict)]
+        if not isinstance(raw_items, list) or not all(isinstance(p, dict) for p in raw_items):
+            raise LavkaApiError("Invalid order items from Lavka.")
+        items = [LavkaClient._trim_order_item(p) for p in raw_items]
         total = _to_amount(_pick(calc, "finalCost", "total", "totalPrice"))
         if total is None:
             total = _to_amount(_pick(order, "cartTotalPrice", "totalPriceValue", "total"))
         delivery_cost = _to_amount(_pick(calc, "deliveryCost"))
         if delivery_cost is None:
             delivery_cost = _to_amount(_pick(order, "deliveryCost"))
-        return {
-            "order_id": _pick(info, "orderId", "id"),
+        result = {
+            "order_id": order_id,
             "short_order_id": _pick(info, "shortOrderId"),
             "status": status,
             "status_text": _pick(info, "statusText"),
+            "is_failed": info.get("isFailed", True if status == "failed" else None),
             "is_canceled": bool(_pick(info, "isCanceled", default=False))
             or (isinstance(status, str) and status.lower() in ("canceled", "cancelled")),
             "date": date,
@@ -1304,43 +1274,50 @@ class LavkaClient:
             "delivery_cost": delivery_cost,
             "discount": _to_amount(_pick(calc, "discount")),
         }
+        if detail:
+            result["products_price_initial"] = _to_amount(order.get("productsPriceInitial"))
+            result["currency"] = calc.get("currencyCode")
+        return result
+
+    async def _order_log(self, name: str, request_range: dict[str, Any]) -> list[dict[str, Any]]:
+        """Use order-log by default, retaining the GET format for configured legacy endpoints."""
+        detail = name == "order_detail"
+        params = None
+        if not detail and resolve_endpoint(name, self._config.endpoints)["method"].upper() == "GET":
+            params = {"count": request_range["count"]}
+            if "olderThan" in request_range:
+                params["lastOrderId"] = request_range["olderThan"]
+        data = await self._call(
+            name,
+            {"range": request_range, "includeServiceMetadata": False},
+            params=params,
+            path_params=request_range if detail else None,
+        )
+        if isinstance(data, dict) and "orders" not in data and "data" in data:
+            data = data["data"]
+        if not isinstance(data, dict):
+            raise LavkaApiError("Invalid order response from Lavka.")
+        orders = data.get("orders", [data] if detail else None)
+        if not isinstance(orders, list) or not all(isinstance(o, dict) for o in orders):
+            raise LavkaApiError("Invalid order list from Lavka.")
+        return [self._trim_order(o, detail=detail) for o in orders]
 
     async def order_history(self, limit: int = 20, last_order_id: str | None = None) -> list[dict[str, Any]]:
-        """Past orders, newest first; pass the last one's id to get the next page.
-
-        Live ``POST order-log/v1/retrieve`` takes ``range={count, olderThan?}``
-        and answers ``{"orders": [...], "tabs": {...}}`` directly (no ``data``
-        wrapper). One extra order is requested so the end is detectable; only
-        ``limit`` are returned. No ``userIdentity`` is sent — the server scopes
-        history to the session cookies (verified live with and without it).
-        """
-        request_range: dict[str, Any] = {"count": limit + 1}
+        """Past orders, newest first, optionally starting after last_order_id."""
+        if limit < 1:
+            raise LavkaApiError("limit must be positive.")
+        request_range: dict[str, Any] = {"count": limit}
         if last_order_id:
             request_range["olderThan"] = last_order_id
-        data = await self._call(
-            "order_history",
-            {"range": request_range, "includeServiceMetadata": False},
-        )
-        orders = _dig(data, "orders") or _dig(data, "data", "orders") or []
-        if not isinstance(orders, list):
-            orders = []
-        return [self._trim_order(o) for o in orders[:limit] if isinstance(o, dict)]
+        orders = await self._order_log("order_history", request_range)
+        return orders[:limit]
 
     async def get_order(self, order_id: str) -> dict[str, Any]:
-        """One order in full: the summary (with items) plus money details."""
-        data = await self._call(
-            "order_detail",
-            {"range": {"orderId": order_id}, "includeServiceMetadata": False},
-        )
-        orders = _dig(data, "orders") or _dig(data, "data", "orders") or []
-        if orders and isinstance(orders[0], dict):
-            full: dict[str, Any] = orders[0]
-        else:
-            full = _dig(data, "data") or data
-            full = full if isinstance(full, dict) else {}
-        calc = _dig(full, "calculation") or {}
-        return {
-            **self._trim_order(full),
-            "products_price_initial": _to_amount(full.get("productsPriceInitial")),
-            "currency": _dig(calc, "currencyCode"),
-        }
+        """Return only the requested order, with its items and money details."""
+        if not order_id.strip():
+            raise LavkaApiError("order_id is required.")
+        orders = await self._order_log("order_detail", {"orderId": order_id})
+        for order in orders:
+            if order["order_id"] == order_id:
+                return order
+        raise LavkaApiError("Requested order not found in Lavka.", status=404)

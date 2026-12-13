@@ -48,6 +48,16 @@ order — with an explicit human confirmation before any money is charged.
 | `order_history` | — | Past orders with items, totals, dates and statuses, paged. |
 | `get_order` | — | One order in full: items, totals, address, status. |
 
+**Order history.** Pass `next_cursor` from `order_history` as the next call's
+`last_order_id`. A null cursor marks the last page. Use an `order_id` from
+the list with `get_order`. Both tools return line items and totals.
+`is_failed` is null when Lavka does not report it.
+
+**Product labels.** `get_product` returns the full ingredient list when available
+(`composition_source: "full"`). A fallback marked `"ai_summary"` can omit
+ingredients. `allergens` contains Lavka's tags or null if unavailable. Missing
+tags do not establish that a product is safe for someone with an allergy.
+
 **Money safety.** Placing an order is a deliberate two-step flow: `checkout_preview`
 returns the full summary and charges nothing; `confirm_order(confirmed_total)`
 refuses unless a preview was just run and you pass back the exact total it showed.

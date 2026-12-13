@@ -261,10 +261,16 @@ async def search_products(query: str, limit: int = 20) -> dict[str, Any]:
 
 @mcp.tool()
 async def get_product(product: str) -> dict[str, Any]:
-    """Get one product: price, size, stock, description, nutrition. Read-only.
+    """Get price, size, stock, nutrition, ingredients and allergens. Read-only.
 
     `product` is an `id` or `slug` from a search result, or a Lavka link (a
     lavka.yandex.ru/good/... page or a shared ...?item=<id> link).
+
+    `composition_source` identifies the `composition` as the full ingredient list
+    ("full"), a shortened AI summary ("ai_summary"), or null if unavailable.
+    `description_blocks` includes shelf life and producer when supplied. `allergens`
+    lists Lavka's tags or is null if unknown. Never infer allergen safety from
+    missing tags or a summary.
 
     `nutrition` is the КБЖУ block exactly as the product card shows it, numbers
     as Lavka gives them (nothing recomputed), or null when the card has none
@@ -585,24 +591,27 @@ async def active_orders() -> dict[str, Any]:
 
 @mcp.tool()
 async def order_history(limit: int = 20, last_order_id: str | None = None) -> dict[str, Any]:
-    """Get list of past orders. Read-only.
+    """List past orders with items, totals, dates and statuses, newest first. Read-only.
 
-    Use last_order_id from the last result for pagination (pass it as last_order_id
-    to fetch the next page). Returns order id, status, total, items count, date.
+    Request a positive limit. Pass next_cursor as last_order_id to fetch the next
+    page. A null cursor means the end. is_failed is null when Lavka omits it.
     """
+    if limit < 1:
+        return {"ok": False, "error": "limit must be positive."}
     try:
         orders = await _with_client(
-            lambda c: c.order_history(limit=limit, last_order_id=last_order_id),
+            lambda c: c.order_history(limit=limit + 1, last_order_id=last_order_id),
             require_location=False,
         )
-        return {"ok": True, "orders": orders}
+        cursor = orders[limit - 1]["order_id"] if len(orders) > limit else None
+        return {"ok": True, "orders": orders[:limit], "next_cursor": cursor}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool()
 async def get_order(order_id: str) -> dict[str, Any]:
-    """Get full details of a specific order: items, totals, address, status, payment.
+    """Get one order with items, totals, currency, address and status. Read-only.
 
     Pass an order_id from order_history or active_orders.
     """
