@@ -30,6 +30,9 @@ browser = [
 server = [
     "pyjwt[crypto]>=2.8,<3",
 ]
+server-login = [
+    "playwright>=1.55,<2",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",

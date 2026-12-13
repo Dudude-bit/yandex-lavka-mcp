@@ -5,22 +5,29 @@ FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 WORKDIR /app
 
-# Install deps first for better layer caching.
-#
-# From the lock, not from the version ranges. `uv pip install .` resolves
-# afresh every build and ignores uv.lock entirely, so a build months after the
-# last one silently picks up a new major of a dependency — mcp 2.x here, which
-# starts and exits. The lock exists to say which versions this was tested with;
-# this is what makes the image obey it.
-COPY pyproject.toml uv.lock README.md ./
-COPY src ./src
-RUN uv export --frozen --no-dev --extra server --format requirements-txt -o /tmp/requirements.txt \
- && uv pip install --system --no-cache -r /tmp/requirements.txt \
- && uv pip install --system --no-cache --no-deps . \
- && rm -f /tmp/requirements.txt
+ARG SERVER_LOGIN=0
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/lavka-browsers
 
-# Run as a non-root user.
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN set -eu; \
+    set -- --extra server; \
+    if [ "$SERVER_LOGIN" = 1 ]; then set -- "$@" --extra server-login; fi; \
+    uv export --frozen --no-dev --no-emit-project "$@" --format requirements-txt -o /tmp/requirements.txt; \
+    uv pip install --system --no-cache -r /tmp/requirements.txt; \
+    rm -f /tmp/requirements.txt
+
 RUN useradd --create-home --uid 10001 app
+RUN if [ "$SERVER_LOGIN" = 1 ]; then \
+        set -eu; \
+        python -m playwright install --with-deps firefox; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends tigervnc-standalone-server fonts-dejavu-core; \
+        apt-get clean; \
+        install -d -o app -g app -m 0700 /var/lib/lavka/session /run/lavka-viewer; \
+    fi
+
+COPY src ./src
+RUN uv pip install --system --no-cache --no-deps .
 USER app
 
 # Defaults to stdio, so a bare `docker run -i` (and MCP introspection tools) get

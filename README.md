@@ -25,7 +25,7 @@ order — with an explicit human confirmation before any money is charged.
 
 | Tool | Charges? | What it does |
 |------|:---:|------|
-| `lavka_status` | — | Is the session + location set up? |
+| `lavka_status` | — | Verify sign-in with a history lookup and check the delivery location. |
 | `list_addresses` | — | Your saved Lavka addresses, by name. |
 | `use_address` | — | Switch delivery to a saved address by name. |
 | `set_delivery_address` | — | Set delivery to any address by text (any city). |
@@ -205,6 +205,45 @@ it with your own auth. Leaving OAuth unset is allowed for loopback/local use.
 > Session cookies expire; when calls start failing, re-capture them and update
 > the `YANDEX_LAVKA_MCP_CONFIG_JSON` secret. There is no headless Yandex login.
 > The captcha pass (below) is a separate secret, so it survives this.
+
+### Sign in on the server
+
+For a personal Linux deployment, build the image with `SERVER_LOGIN=1`.
+This adds Firefox, Playwright and TigerVNC. The desktop only runs when the
+operator starts a login. The existing installation and stdio setup do not
+require browser dependencies.
+
+1. Keep the delivery settings in `YANDEX_LAVKA_MCP_CONFIG_JSON`. Configure
+   streamable HTTP with OAuth and limit `YANDEX_LAVKA_MCP_OAUTH_SUBJECTS` to
+   the intended owner. Use a single replica. Mount a private persistent
+   directory at `/var/lib/lavka/session` and a separate private host directory
+   at `/run/lavka-viewer`. Both must belong to the service user (UID 10001)
+   with mode 0700.
+2. Run the following command as the service user inside the deployed app.
+   Leave `YANDEX_LAVKA_MCP_BROWSER_DIR` unset until the first successful login.
+
+   ```bash
+   python -m yandex_lavka_mcp.login --state-dir /var/lib/lavka/session --viewer-dir /run/lavka-viewer
+   ```
+
+3. From a trusted device, forward a loopback port to the host directory's
+   `login.sock` over SSH. For example, if the host directory is
+   `/srv/lavka-viewer`, use `ssh -N -L 127.0.0.1:15900:/srv/lavka-viewer/login.sock your-host`.
+   Open `vnc://127.0.0.1:15900` in a local VNC viewer. The desktop relies on
+   SSH and file permissions for access. Never expose the viewer to the network.
+4. Sign in at Lavka, complete any challenge and open **Мои заказы**.
+   After an independent history request succeeds, the task saves the new
+   login atomically and closes the desktop. Stop the SSH forward. If sign-in
+   fails or times out after 15 minutes, the old state stays intact.
+5. Set `YANDEX_LAVKA_MCP_BROWSER_DIR=/var/lib/lavka/session` and restart the
+   service. Run `lavka_status` to verify access. A missing state file blocks
+   startup in this mode. Browser sessions use their own authentication and
+   ignore cookies and extra headers from the old configuration. Repeat steps
+   2–4 and restart to renew access.
+
+Treat the private state directory as a credential. It never belongs in the
+repository, logs, a support message or a public mount. The login command
+is deliberately unavailable through MCP.
 
 ## Captcha from a server
 
