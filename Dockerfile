@@ -19,9 +19,9 @@ RUN set -eu; \
 RUN useradd --create-home --uid 10001 app
 RUN if [ "$SERVER_LOGIN" = 1 ]; then \
         set -eu; \
-        python -m playwright install --with-deps firefox; \
         apt-get update; \
-        apt-get install -y --no-install-recommends tigervnc-standalone-server fonts-dejavu-core; \
+        apt-get install -y --no-install-recommends libatomic1 tigervnc-standalone-server fonts-dejavu-core; \
+        python -m playwright install --with-deps firefox; \
         apt-get clean; \
         install -d -o app -g app -m 0700 /var/lib/lavka/session /run/lavka-viewer; \
     fi
