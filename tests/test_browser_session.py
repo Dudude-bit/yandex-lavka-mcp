@@ -12,6 +12,15 @@ from yandex_lavka_mcp.client import LavkaClient
 from yandex_lavka_mcp.errors import LavkaApiError, LavkaConfigError
 
 
+def transport_for(api):
+    from yandex_lavka_mcp.browser_session import BrowserTransport
+
+    api.storage_state.return_value = {"cookies": []}
+    factory = AsyncMock()
+    factory.new_context.return_value = api
+    return BrowserTransport(api, factory)
+
+
 def response(body, status=200):
     result = AsyncMock()
     result.status = status
@@ -27,7 +36,6 @@ async def test_plugin_identifies_reads_without_labeling_mutations_as_safe():
 
 
 async def test_browser_session_uses_project_client_without_legacy_secrets(monkeypatch):
-    from yandex_lavka_mcp.browser_session import BrowserTransport
 
     home = response(HOMEPAGE_HTML)
     data = response({"orders": [{"orderId": "right", "calculation": {"items": []}}]})
@@ -36,7 +44,7 @@ async def test_browser_session_uses_project_client_without_legacy_secrets(monkey
     cfg = config()
     cfg.headers.update({"Authorization": "old", "cookie": "old", "X-Private": "old"})
     monkeypatch.setattr(server, "_load", lambda: cfg)
-    monkeypatch.setattr(server, "_browser_transport", BrowserTransport(api))
+    monkeypatch.setattr(server, "_browser_transport", transport_for(api))
     result = await server.order_history(limit=1)
     assert result["ok"] and result["orders"][0]["order_id"] == "right"
     fetch = api.fetch.call_args
@@ -51,7 +59,6 @@ async def test_browser_session_uses_project_client_without_legacy_secrets(monkey
 
 
 async def test_browser_status_does_not_assume_old_cookies_are_valid(monkeypatch):
-    from yandex_lavka_mcp.browser_session import BrowserTransport
 
     api = AsyncMock()
     api.fetch.side_effect = [
@@ -61,16 +68,15 @@ async def test_browser_status_does_not_assume_old_cookies_are_valid(monkeypatch)
     cfg = config()
     cfg.cookies.clear()
     monkeypatch.setattr(server, "_load", lambda: cfg)
-    monkeypatch.setattr(server, "_browser_transport", BrowserTransport(api))
+    monkeypatch.setattr(server, "_browser_transport", transport_for(api))
     assert (await server.lavka_status())["authenticated"] is True
     assert (await server.lavka_status())["authenticated"] is False
 
 
 async def test_server_login_refuses_a_different_origin_or_untrusted_url():
-    from yandex_lavka_mcp.browser_session import BrowserTransport
 
     api = AsyncMock()
-    async with httpx.AsyncClient(transport=BrowserTransport(api)) as client:
+    async with httpx.AsyncClient(transport=transport_for(api)) as client:
         for url in ("https://other.example/", "http://lavka.yandex.ru/", "https://lavka.yandex.ru:8080/"):
             with pytest.raises(LavkaConfigError):
                 await client.get(url)
@@ -78,11 +84,10 @@ async def test_server_login_refuses_a_different_origin_or_untrusted_url():
 
 
 async def test_browser_submit_errors_are_private_and_never_replayed():
-    from yandex_lavka_mcp.browser_session import BrowserTransport
 
     api = AsyncMock()
     api.fetch.side_effect = [response(HOMEPAGE_HTML), RuntimeError("private content")]
-    async with LavkaClient(config(), transport=BrowserTransport(api)) as client:
+    async with LavkaClient(config(), transport=transport_for(api)) as client:
         with pytest.raises(LavkaApiError, match="Network error") as exc:
             await client._call("order_create", {}, retry=False)
     assert api.fetch.await_count == 2
@@ -109,3 +114,49 @@ async def test_missing_or_public_state_cannot_fall_back_to_old_credentials(tmp_p
         with pytest.raises(LavkaConfigError):
             async with open_session(tmp_path):
                 pytest.fail("unexpected fallback")
+
+
+@pytest.mark.parametrize("value", ["", " "])
+def test_empty_directory_setting_does_not_silently_use_legacy_login(monkeypatch, value):
+    monkeypatch.setenv("YANDEX_LAVKA_MCP_BROWSER_DIR", value)
+    monkeypatch.setattr(server.mcp, "run", lambda **kwargs: None)
+    with pytest.raises(SystemExit, match="directory"):
+        server.run()
+
+
+async def test_empty_state_fails_closed_before_serving(tmp_path):
+    from yandex_lavka_mcp.browser_session import open_session
+
+    state = tmp_path / "state.json"
+    state.write_text('{"cookies":[],"origins":[]}')
+    state.chmod(0o600)
+    with pytest.raises(LavkaConfigError, match="authenticated"):
+        async with open_session(tmp_path):
+            pytest.fail("empty state accepted")
+
+
+async def test_browser_proxy_cookie_rotation_and_html_precedence():
+    from yandex_lavka_mcp.browser_session import BrowserTransport
+
+    api = AsyncMock()
+    api.fetch.side_effect = [
+        response(HOMEPAGE_HTML),
+        response({}, 401),
+        response('{"csrfToken":"new-bff"}'),
+        response({"orders": []}),
+    ]
+    # Only the proxy cookie is modeled. The request context manages the account.
+    api.storage_state.side_effect = [
+        {"cookies": [{"name": "lavka__auth-proxy-ct", "value": "old"}]},
+        {"cookies": [{"name": "lavka__auth-proxy-ct", "value": "old"}]},
+        {"cookies": [{"name": "lavka__auth-proxy-ct", "value": "rotated"}]},
+    ]
+    factory = AsyncMock()
+    factory.new_context.return_value = api
+    transport = BrowserTransport(api, factory)
+    async with LavkaClient(config(), transport=transport) as client:
+        await client.order_history()
+    sent = [call.kwargs["headers"]["x-csrf-token"] for call in api.fetch.call_args_list if call.kwargs["method"] == "POST"]
+    assert sent == ["tok-123", "rotated"]
+    state = factory.new_context.call_args_list[0].kwargs["storage_state"]
+    assert [c["value"] for c in state["cookies"] if c["name"] == "lavka__auth-proxy-ct"] == ["tok-123"]

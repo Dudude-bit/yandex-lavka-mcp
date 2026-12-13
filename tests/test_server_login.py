@@ -34,7 +34,10 @@ def mock_verification(monkeypatch, status):
             return r
 
         api.fetch.side_effect = fetch
-        yield BrowserTransport(api)
+        api.storage_state.return_value = {"cookies": []}
+        factory = AsyncMock()
+        factory.new_context.return_value = api
+        yield BrowserTransport(api, factory)
 
     monkeypatch.setattr(login, "open_session", saved_login)
     return api
@@ -95,3 +98,35 @@ def test_login_task_has_one_owner(tmp_path):
                 pytest.fail("two login windows would share the desktop")
     with login.exclusive_login(tmp_path):
         pass
+
+
+async def test_stalled_display_has_its_own_deadline_and_is_reaped(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from yandex_lavka_mcp import login
+
+    # No real display or process. Exercise cancellation during X startup.
+    started = asyncio.Event()
+    display = Mock(returncode=None)
+    display.wait = AsyncMock(return_value=0)
+
+    async def start(*args, **kwargs):
+        started.set()
+        return display
+
+    create = AsyncMock(side_effect=start)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+
+    async def opening():
+        async with login.desktop(tmp_path):
+            pytest.fail("no display socket exists")
+
+    task = asyncio.create_task(opening())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    display.terminate.assert_called_once()
+    display.wait.assert_awaited_once()
+    assert create.call_args.args[0] == "timeout"
+    assert create.call_args.kwargs["start_new_session"] is True

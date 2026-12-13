@@ -670,3 +670,12 @@ async def test_checkout_stops_if_depot_lookup_returns_captcha():
         with pytest.raises(LavkaApiError, match="captcha"):
             await client.place_order(confirmed_total=219, expected_cart_version=3, poll=0)
     assert not submit.called
+
+
+@respx.mock
+async def test_checkout_rejects_a_non_finite_live_price_before_payment():
+    _mock_homepage()
+    _order_cart_route(total="NaN")
+    async with LavkaClient(_config()) as client:
+        with pytest.raises(LavkaApiError, match="total"):
+            await client.place_order(confirmed_total=219, expected_cart_version=3, poll=0)

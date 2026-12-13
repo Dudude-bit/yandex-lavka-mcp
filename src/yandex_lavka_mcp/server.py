@@ -12,6 +12,7 @@ told to honour; the hard, enforced guarantee is the preview/cart match.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import time
 from pathlib import Path
@@ -20,9 +21,8 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from .browser_session import BrowserTransport, open_session
-
 from .auth import build_token_verifier
+from .browser_session import BrowserTransport, open_session
 from .client import LavkaClient
 from .config import Config, Location, load_config, save_config
 from .errors import LavkaAuthError, LavkaConfigError, LavkaError
@@ -512,6 +512,8 @@ async def confirm_order(confirmed_total: float) -> dict[str, Any]:
     preview_total = _LAST_PREVIEW.get("total")
     if preview_total is None:
         return _err(LavkaError("Preview had no total; re-run checkout_preview."))
+    if not math.isfinite(confirmed_total) or not math.isfinite(preview_total):
+        return _err(LavkaError("Invalid total. Re-run checkout_preview."))
     if abs(float(confirmed_total) - float(preview_total)) > _PRICE_TOLERANCE:
         return _err(
             LavkaError(
@@ -521,6 +523,8 @@ async def confirm_order(confirmed_total: float) -> dict[str, Any]:
             )
         )
     expected_version = _LAST_PREVIEW.get("cart_version")
+    # Consume the preview before yielding. A timeout may mean the order already exists.
+    _LAST_PREVIEW.clear()
     try:
         # place_order re-reads the cart and aborts (charges nothing) if it drifted
         # from the previewed total/version.
@@ -529,7 +533,6 @@ async def confirm_order(confirmed_total: float) -> dict[str, Any]:
                 confirmed_total=float(confirmed_total), expected_cart_version=expected_version
             )
         )
-        _LAST_PREVIEW.clear()
         status = result.get("payment_status")
         note = None
         if status == "wait_user_action" and result.get("redirect_url"):
@@ -544,7 +547,7 @@ async def confirm_order(confirmed_total: float) -> dict[str, Any]:
             )
         return {"ok": True, "order": result, "note": note}
     except Exception as exc:  # noqa: BLE001
-        return _err(exc)
+        return _err(LavkaError(f"{exc} Check order_history before trying again with a new preview."))
 
 
 @mcp.tool()
@@ -675,7 +678,9 @@ def run() -> None:
             "YANDEX_LAVKA_MCP_ALLOW_INSECURE=1 if it's fronted by your own auth."
         )
     directory = os.environ.get("YANDEX_LAVKA_MCP_BROWSER_DIR")
-    if directory:
+    if directory is not None:
+        if not directory.strip():
+            raise SystemExit("The server login directory cannot be empty.")
         if transport != "streamable-http" or not _verifier or not _verifier.allowed_subjects:
             raise SystemExit("Server login requires streamable HTTP, OAuth and YANDEX_LAVKA_MCP_OAUTH_SUBJECTS.")
         try:

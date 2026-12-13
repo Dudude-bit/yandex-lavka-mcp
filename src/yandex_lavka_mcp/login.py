@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import signal
 import stat
 import tempfile
 from contextlib import asynccontextmanager, contextmanager
@@ -57,12 +58,13 @@ async def desktop(directory: Path):
     if socket.is_socket():
         socket.unlink()
     display = await asyncio.create_subprocess_exec(
-        "Xtigervnc", ":61", "-geometry", "1360x880", "-depth", "24",
+        "timeout", "--kill-after=5s", "17m", "Xtigervnc", ":61", "-geometry", "1360x880", "-depth", "24",
         "-nolisten", "tcp", "-rfbport", "-1", "-rfbunixpath", str(socket),
-        "-rfbunixmode", "0600", "-SecurityTypes", "None", "-NeverShared",
+        "-SecurityTypes", "None", "-NeverShared",
         "-DisconnectClients=0", "-AcceptCutText=0", "-SendCutText=0",
         "-desktop", "Lavka sign-in",
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
     )
     try:
         async with asyncio.timeout(15):
@@ -84,6 +86,7 @@ async def desktop(directory: Path):
 async def sign_in(directory: Path, viewer: Path) -> None:
     from playwright.async_api import async_playwright
 
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     with exclusive_login(directory), tempfile.TemporaryDirectory() as home:
         # The browser has no need for the service's environment or its old login.
         env = {k: os.environ[k] for k in ("PATH", "PLAYWRIGHT_BROWSERS_PATH") if k in os.environ}
@@ -117,6 +120,8 @@ def main() -> None:
     os.umask(0o077)
     try:
         asyncio.run(sign_in(args.state_dir, args.viewer_dir))
+    except asyncio.CancelledError:
+        raise SystemExit("Private login cancelled.") from None
     except (TimeoutError, LavkaConfigError, LavkaAuthError, LavkaApiError) as exc:
         raise SystemExit(str(exc) or "Private login timed out.") from None
     except Exception as exc:

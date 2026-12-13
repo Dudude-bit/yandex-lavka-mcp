@@ -70,3 +70,39 @@ async def test_set_location_clears_preview():
     server._LAST_PREVIEW.update(_fresh(total=500.0))
     _call(server.set_location)(lat=55.0, lon=37.0, label="B")
     assert server._LAST_PREVIEW == {}
+
+
+async def test_only_one_confirm_can_claim_a_preview(monkeypatch):
+    import asyncio
+
+    claimed = []
+
+    async def in_flight(_fn):
+        claimed.append(1)
+        await asyncio.sleep(0)
+        return {"order_id": "fake", "payment_status": "paid"}
+
+    monkeypatch.setattr(server, "_with_client", in_flight)
+    server._LAST_PREVIEW.update(_fresh(total=178.0, cart_version=1))
+    results = await asyncio.gather(server.confirm_order(178.0), server.confirm_order(178.0))
+    assert len(claimed) == 1
+    assert sorted(r["ok"] for r in results) == [False, True]
+
+
+async def test_unknown_payment_outcome_consumes_preview(monkeypatch):
+    async def timed_out(_fn):
+        raise server.LavkaError("Network error calling order_create.")
+
+    monkeypatch.setattr(server, "_with_client", timed_out)
+    server._LAST_PREVIEW.update(_fresh(total=178.0, cart_version=1))
+    result = await server.confirm_order(178.0)
+    assert not result["ok"] and "history" in result["error"]
+    again = await server.confirm_order(178.0)
+    assert not again["ok"] and "No fresh" in again["error"]
+
+
+@pytest.mark.parametrize("amount", [float("nan"), float("inf")])
+async def test_confirm_refuses_non_finite_totals(amount):
+    server._LAST_PREVIEW.update(_fresh(total=amount, cart_version=1))
+    result = await server.confirm_order(amount)
+    assert not result["ok"] and "total" in result["error"]

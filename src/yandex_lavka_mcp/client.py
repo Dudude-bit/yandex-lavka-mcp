@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import math
 import re
 import uuid
 from typing import Any
@@ -1031,7 +1032,8 @@ class LavkaClient:
                 "and confirm the new total before ordering."
             )
         if confirmed_total is not None and (
-            live_total is None or abs(float(live_total) - float(confirmed_total)) > _PRICE_TOLERANCE
+            live_total is None or not math.isfinite(live_total) or not math.isfinite(confirmed_total)
+            or abs(float(live_total) - float(confirmed_total)) > _PRICE_TOLERANCE
         ):
             raise LavkaApiError(
                 f"Cart total changed since you confirmed ({confirmed_total} → {live_total}). "
