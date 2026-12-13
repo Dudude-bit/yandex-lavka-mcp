@@ -31,7 +31,7 @@ order — with an explicit human confirmation before any money is charged.
 | `set_delivery_address` | — | Set delivery to any address by text (any city). |
 | `set_location` | — | Set delivery point by raw lat/lon. |
 | `search_products` | — | Search the catalog at the current location. |
-| `get_product` | — | Product detail by id, slug or Lavka link, incl. nutrition (КБЖУ per 100 g / per portion, as the card shows it). |
+| `get_product` | — | Product detail by id, slug or Lavka link: nutrition (КБЖУ per 100 g / per portion, as the card shows it), composition, shelf life / producer blocks, allergens. |
 | `list_categories` | — | Catalog menu: category groups with their categories (per storefront). |
 | `get_category_group` | — | Categories inside one catalog group, by group id. |
 | `get_category_products` | — | Products in a category + its subcategory shelf counts; optional subcategory filter. |
@@ -45,8 +45,18 @@ order — with an explicit human confirmation before any money is charged.
 | `confirm_order` | **YES** | Places the order and charges the default card (or the one set above). |
 | `cancel_order` | — | Cancel an order by id. |
 | `active_orders` | — | Currently tracked orders with status/ETA. |
-| `order_history` | — | Past orders (total, items count, date), paged. |
+| `order_history` | — | Past orders with items, totals, dates and statuses, paged. |
 | `get_order` | — | One order in full: items, totals, address, status. |
+
+**Order history.** Pass `next_cursor` from `order_history` as the next call's
+`last_order_id`. A null cursor marks the last page. Use an `order_id` from
+the list with `get_order`. Both tools return line items and totals.
+`is_failed` is null when Lavka does not report it.
+
+**Product labels.** `get_product` returns the full ingredient list when available
+(`composition_source: "full"`). A fallback marked `"ai_summary"` can omit
+ingredients. `allergens` contains Lavka's tags or null if unavailable. Missing
+tags do not establish that a product is safe for someone with an allergy.
 
 **Money safety.** Placing an order is a deliberate two-step flow: `checkout_preview`
 returns the full summary and charges nothing; `confirm_order(confirmed_total)`
@@ -101,6 +111,10 @@ python scripts/extract_chrome_cookies.py          # auto-detects your profile
 ```bash
 python scripts/import_cookies.py --header "Session_id=...; yandexuid=...; L=..."
 ```
+
+Keep session values in the `cookies` section of the config. The client manages
+`Cookie`, both CSRF headers and `X-Grocery-Trusted-User` on each session,
+ignoring stale copies in `headers`.
 
 Session cookies expire — re-run when calls start failing with "Lavka session is
 not authorized".

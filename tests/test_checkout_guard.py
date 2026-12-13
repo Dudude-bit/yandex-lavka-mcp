@@ -20,7 +20,10 @@ def _call(tool):
 
 
 @pytest.fixture(autouse=True)
-def _clear_preview():
+def _isolate_checkout(monkeypatch, tmp_path):
+    # Never let a guard test read or mutate the developer's real cart.
+    monkeypatch.setenv("YANDEX_LAVKA_MCP_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("YANDEX_LAVKA_MCP_CONFIG_JSON", raising=False)
     server._LAST_PREVIEW.clear()
     yield
     server._LAST_PREVIEW.clear()
@@ -58,13 +61,12 @@ async def test_cart_change_invalidates_preview():
     server._LAST_PREVIEW.update(_fresh(total=178.0))
     # add_to_cart clears the preview before doing any network work; it will then
     # fail on missing config, but the preview must already be cleared.
-    await _call(server.add_to_cart)("some-id", 1)
+    result = await _call(server.add_to_cart)("some-id", 1)
+    assert not result["ok"] and "Not signed in" in result["error"]
     assert server._LAST_PREVIEW == {}
 
 
-async def test_set_location_clears_preview(monkeypatch, tmp_path):
-    # Redirect config writes to a temp dir so the real config is untouched.
-    monkeypatch.setenv("YANDEX_LAVKA_MCP_CONFIG_DIR", str(tmp_path))
+async def test_set_location_clears_preview():
     server._LAST_PREVIEW.update(_fresh(total=500.0))
     _call(server.set_location)(lat=55.0, lon=37.0, label="B")
     assert server._LAST_PREVIEW == {}
