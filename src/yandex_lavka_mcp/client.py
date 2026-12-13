@@ -941,15 +941,15 @@ class LavkaClient:
         chosen = self._ctx("paymentMethodId")
         if chosen:
             for m in (await self.list_payment_methods()).get("methods") or []:
-                if m.get("id") == chosen:
+                if m.get("id") == chosen and m.get("available"):
                     return {"id": chosen, "type": m.get("type") or "card", "label": m.get("label"), "bank": m.get("bank")}
-            return {"id": chosen, "type": "card"}
+            raise LavkaApiError("The selected card is unavailable. Choose another payment method.")
         on_cart = self._payment_method(cart)
         if on_cart and on_cart.get("id"):
             return on_cart
         info = await self.list_payment_methods()
         methods = info.get("methods") or []
-        pick = next((m for m in methods if m.get("id") == info.get("default_id")), None)
+        pick = next((m for m in methods if m.get("available") and m.get("id") == info.get("default_id")), None)
         pick = pick or next((m for m in methods if m.get("available")), None)
         if pick:
             return {"id": pick["id"], "type": pick.get("type") or "card", "label": pick.get("label"), "bank": pick.get("bank")}
@@ -1009,6 +1009,8 @@ class LavkaClient:
         *,
         confirmed_total: float | None = None,
         expected_cart_version: int | None = None,
+        expected_payment_id: str | None = None,
+        expected_cart_id: str | None = None,
         poll: int = 6,
     ) -> dict[str, Any]:
         """Submit the order (real charge on the on-file card) and poll payment.
@@ -1025,6 +1027,8 @@ class LavkaClient:
         live_total = summary.get("total")
 
         # Fail closed on any drift between preview/confirm and now.
+        if expected_cart_id is not None and cart.get("cartId") != expected_cart_id:
+            raise LavkaApiError("Cart changed since the preview. Re-run checkout_preview.")
         if expected_cart_version is not None and live_version != expected_cart_version:
             raise LavkaApiError(
                 "Cart changed since the preview (version "
@@ -1051,6 +1055,8 @@ class LavkaClient:
             )
 
         payment = await self._resolve_payment(cart)
+        if expected_payment_id is not None and payment.get("id") != expected_payment_id:
+            raise LavkaApiError("Payment method changed since the preview. Re-run checkout_preview.")
         if not payment.get("id"):
             raise LavkaApiError(
                 "No payment method available. Add a card in the Lavka app, or pick "

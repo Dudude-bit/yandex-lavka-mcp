@@ -42,7 +42,7 @@ order — with an explicit human confirmation before any money is charged.
 | `checkout_preview` | **no** | Full summary: items, subtotal, discount, delivery, ETA, payment, total. |
 | `list_payment_methods` | — | Your saved cards and which is the default. |
 | `set_payment_method` | — | Choose which card orders charge. |
-| `confirm_order` | **YES** | Places the order and charges the default card (or the one set above). |
+| `confirm_order` | **YES** | Places the order using the card shown in the confirmed preview. |
 | `cancel_order` | — | Cancel an order by id. |
 | `active_orders` | — | Currently tracked orders with status/ETA. |
 | `order_history` | — | Past orders with items, totals, dates and statuses, paged. |
@@ -58,10 +58,13 @@ the list with `get_order`. Both tools return line items and totals.
 ingredients. `allergens` contains Lavka's tags or null if unavailable. Missing
 tags do not establish that a product is safe for someone with an allergy.
 
-**Money safety.** Placing an order is a deliberate two-step flow: `checkout_preview`
-returns the full summary and charges nothing; `confirm_order(confirmed_total)`
-refuses unless a preview was just run and you pass back the exact total it showed.
-Change the cart and the preview is invalidated — you must preview again.
+**Money safety.** `checkout_preview` returns a summary and a single-use
+`preview_id`. It charges nothing. Show the address, card and total to the user.
+Only after explicit confirmation, call `confirm_order(confirmed_total, preview_id)`
+with the exact amount and ID from that same preview. A new preview or a change
+to the cart, delivery or payment selection invalidates the previous one.
+Confirmation also checks the live cart ID, version, total and card.
+If the outcome is uncertain, check order history before trying again.
 
 **3-D Secure.** `confirm_order` submits the order and charges the on-file card,
 then polls payment status. If your bank requires 3-D Secure, `payment_status`
@@ -244,6 +247,19 @@ require browser dependencies.
 Treat the private state directory as a credential. It never belongs in the
 repository, logs, a support message or a public mount. The login command
 is deliberately unavailable through MCP.
+
+### Hosted delivery and payment preferences
+
+The delivery tools and `set_payment_method` remember your selections between
+calls and restarts. Passing an empty card ID clears the choice. Check the
+actual payment method in `checkout_preview` before confirming.
+
+In browser mode the server saves a private `preferences.json` next to the
+verified login. A fresh sign-in starts from the deployment defaults.
+For deployments using only `YANDEX_LAVKA_MCP_CONFIG_JSON`, mount a private
+persistent `YANDEX_LAVKA_MCP_CONFIG_DIR` (mode 0700). Replacing the inline
+configuration resets those overrides. The file can contain an address and
+a saved payment method ID. Keep it private and use one replica per account.
 
 ## Captcha from a server
 

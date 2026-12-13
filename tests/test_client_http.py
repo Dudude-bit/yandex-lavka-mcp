@@ -679,3 +679,37 @@ async def test_checkout_rejects_a_non_finite_live_price_before_payment():
     async with LavkaClient(_config()) as client:
         with pytest.raises(LavkaApiError, match="total"):
             await client.place_order(confirmed_total=219, expected_cart_version=3, poll=0)
+
+
+@respx.mock
+async def test_live_payment_must_match_the_preview_even_if_the_total_is_unchanged():
+    _mock_homepage()
+    _order_cart_route()
+    async with LavkaClient(_config()) as client:
+        with pytest.raises(LavkaApiError, match="Payment method changed"):
+            await client.place_order(confirmed_total=219, expected_cart_version=3,
+                                     expected_payment_id="another-card", poll=0)
+
+
+@respx.mock
+@pytest.mark.parametrize("methods", [[], [{"id": "gone", "type": "card", "availability": {"available": False}}]])
+async def test_missing_or_disabled_selected_card_never_falls_back(methods):
+    _mock_homepage()
+    _order_cart_route()
+    respx.post("https://lavka.yandex.ru/api/v1/providers/payments/v1/methods").mock(
+        return_value=httpx.Response(200, json={"methods": methods})
+    )
+    cfg = _config()
+    cfg.context["paymentMethodId"] = "gone"
+    async with LavkaClient(cfg) as client:
+        with pytest.raises(LavkaApiError, match="unavailable"):
+            await client.place_order(confirmed_total=219, expected_cart_version=3, poll=0)
+
+
+@respx.mock
+async def test_cart_identity_must_match_when_version_and_price_are_identical():
+    _mock_homepage()
+    _order_cart_route()
+    async with LavkaClient(_config()) as client:
+        with pytest.raises(LavkaApiError, match="Cart changed"):
+            await client.place_order(confirmed_total=219, expected_cart_version=3, expected_cart_id="another")

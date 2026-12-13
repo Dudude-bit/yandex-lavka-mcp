@@ -15,6 +15,7 @@ import asyncio
 import math
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +27,14 @@ from .browser_session import BrowserTransport, open_session
 from .client import LavkaClient
 from .config import Config, Location, load_config, save_config
 from .errors import LavkaAuthError, LavkaConfigError, LavkaError
+from .preferences import Preferences
 
 # Host/port only matter for the HTTP transports; harmless for stdio.
 _HOST = os.environ.get("YANDEX_LAVKA_MCP_HOST", "127.0.0.1")
 _PORT = int(os.environ.get("YANDEX_LAVKA_MCP_PORT", "8000"))
 _verifier = build_token_verifier()
 _browser_transport: BrowserTransport | None = None
+_browser_preferences: Preferences | None = None
 _READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
 mcp = FastMCP(
@@ -47,13 +50,45 @@ mcp = FastMCP(
 # it so the model cannot place an order it never previewed, and cannot place one
 # for a total different from what the user approved.
 _LAST_PREVIEW: dict[str, Any] = {}
+_checkout_lock = asyncio.Lock()
+_checkout_version = 0
 
 _PRICE_TOLERANCE = 0.01
 _PREVIEW_TTL_SECONDS = 180  # a confirm must follow its preview within this window
 
 
 def _load() -> Config:
-    return load_config()
+    config = load_config()
+    if prefs := _browser_preferences or Preferences.for_inline():
+        prefs.apply(config)
+    return config
+
+
+def _invalidate_preview() -> None:
+    global _checkout_version
+    _checkout_version += 1
+    _LAST_PREVIEW.clear()
+
+
+def _ensure_idle() -> None:
+    if _checkout_lock.locked():
+        raise LavkaConfigError("Cart update or order confirmation in progress. Wait for it to finish.")
+
+
+async def _cart_write(fn):
+    _ensure_idle()
+    async with _checkout_lock:
+        _invalidate_preview()
+        return await _with_client(fn)
+
+
+def _save_choice(config: Config, *, payment: bool = False) -> None:
+    _ensure_idle()
+    if prefs := _browser_preferences or Preferences.for_inline():
+        prefs.save(config, payment=payment)
+    else:
+        save_config(config)
+    _invalidate_preview()
 
 
 def _err(exc: Exception) -> dict[str, Any]:
@@ -108,7 +143,7 @@ async def lavka_status() -> dict[str, Any]:
 
 
 @mcp.tool()
-def set_location(
+async def set_location(
     lat: float | None = None,
     lon: float | None = None,
     address_id: str | None = None,
@@ -118,53 +153,48 @@ def set_location(
 
     Provide either lat+lon coordinates or a saved address_id. Persists to config.
     """
-    _LAST_PREVIEW.clear()  # location drives catalog/prices; any prior preview is stale
-    config = _load()
-    config.location = Location(lat=lat, lon=lon, address_id=address_id, label=label)
-    if not config.location.is_set():
-        return _err(ValueError("Provide lat+lon or address_id."))
-    save_config(config)
-    return {"ok": True, "location": config.location.to_dict()}
+    if address_id:
+        if lat is not None or lon is not None:
+            return _err(ValueError("Provide coordinates or an address_id, not both."))
+        try:
+            addresses = await _with_client(lambda c: c.list_addresses(), require_location=False)
+        except Exception as exc:
+            return _err(exc)
+        matches = [a for a in addresses if a.get("address_id") == address_id]
+        if len(matches) != 1:
+            return _err(ValueError("Unknown or ambiguous saved address. Check list_addresses."))
+        source = matches[0]
+    else:
+        source = {"lat": lat, "lon": lon}
+    return _save_address(source, label=label)
 
 
-def _apply_address(
-    config: Config,
-    *,
-    lat: float | None,
-    lon: float | None,
-    city: str | None,
-    street: str | None,
-    house: str | None,
-    label: str | None,
-    flat: str | None = None,
-    entrance: str | None = None,
-    floor: str | None = None,
-    comment: str | None = None,
-    place_id: str | None = None,
-    country: str | None = None,
-) -> None:
-    """Point the config at a delivery address: coords + additionalData + the
-    placeId/country needed to place an order."""
-    config.location = Location(lat=lat, lon=lon, label=label)
-    address: dict[str, Any] = {}
-    if city:
-        address["city"] = city
-    if street:
-        address["street"] = street
-    if house:
-        address["house"] = str(house)
-    if flat:
-        address["flat"] = str(flat)
-    if entrance:
-        address["entrance"] = str(entrance)
-    if floor:
-        address["floor"] = str(floor)
-    if comment:
-        address["comment"] = comment
-    config.context["additionalData"] = address
-    config.context["placeId"] = place_id or ""
-    config.context["country"] = country or "Россия"
-    save_config(config)
+def _save_address(
+    source: dict[str, Any], *, label: str | None = None,
+    flat: str | None = None, entrance: str | None = None, comment: str | None = None,
+) -> dict[str, Any]:
+    lat, lon = source.get("lat"), source.get("lon")
+    if not (isinstance(lat, (int, float)) and -90 <= lat <= 90
+            and isinstance(lon, (int, float)) and -180 <= lon <= 180):
+        return _err(ValueError("Provide valid lat+lon or a saved address with coordinates."))
+    try:
+        config = _load()
+        config.location = Location(
+            lat=lat, lon=lon, address_id=source.get("address_id"),
+            label=label or source.get("label") or source.get("text"),
+        )
+        fields = ("city", "street", "house", "flat", "entrance", "floor", "comment")
+        address = {k: str(source[k]) for k in fields if source.get(k) not in (None, "")}
+        for key, value in (("flat", flat), ("entrance", entrance), ("comment", comment)):
+            if value is not None:
+                address[key] = value
+        config.context.update(
+            additionalData=address, placeId=source.get("place_id") or "", country=source.get("country") or "Россия",
+        )
+        _save_choice(config)
+    except LavkaConfigError as exc:
+        return _err(exc)
+    return {"ok": True, "location": config.location.to_dict(), "address": address}
 
 
 @mcp.tool(annotations=_READ_ONLY)
@@ -190,39 +220,20 @@ async def use_address(
     A saved address carries city/street/house; pass flat/entrance/comment if the
     order needs them.
     """
-    _LAST_PREVIEW.clear()
+    key = name.strip().casefold()
+    if not key:
+        return _err(ValueError("Provide a saved address name."))
     try:
         addresses = await _with_client(lambda c: c.list_addresses(), require_location=False)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return _err(exc)
-    key = name.strip().lower()
-    match = next(
-        (a for a in addresses if key in (a.get("label") or "").lower()),
-        None,
-    ) or next(
-        (a for a in addresses if key in (a.get("full_address") or "").lower()),
-        None,
-    )
-    if not match:
-        names = [a.get("label") for a in addresses]
-        return _err(ValueError(f"No saved address matches {name!r}. You have: {names}"))
-    config = _load()
-    _apply_address(
-        config,
-        lat=match.get("lat"),
-        lon=match.get("lon"),
-        city=match.get("city"),
-        street=match.get("street"),
-        house=match.get("house"),
-        label=match.get("label"),
-        flat=flat or match.get("flat"),
-        entrance=entrance or match.get("entrance"),
-        floor=match.get("floor"),
-        comment=comment or match.get("comment"),
-        place_id=match.get("place_id"),
-        country=match.get("country"),
-    )
-    return {"ok": True, "location": config.location.to_dict(), "address": config.context["additionalData"]}
+    candidates = [(a, [(a.get(k) or "").casefold() for k in ("label", "full_address")]) for a in addresses]
+    matches = [a for a, names in candidates if key in names]
+    if not matches:
+        matches = [a for a, names in candidates if any(key in n for n in names)]
+    if len(matches) != 1:
+        return _err(ValueError("Choose a unique saved address. Check list_addresses or use set_location with address_id."))
+    return _save_address(matches[0], flat=flat, entrance=entrance, comment=comment)
 
 
 @mcp.tool()
@@ -234,32 +245,14 @@ async def set_delivery_address(
     Resolves the address to coordinates + city/street/house via Lavka's own geo
     search. Example: set_delivery_address("Казань, улица Баумана, 1", flat="12").
     """
-    _LAST_PREVIEW.clear()
     try:
         resolved = await _with_client(lambda c: c.resolve_address(query), require_location=False)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return _err(exc)
-    config = _load()
-    _apply_address(
-        config,
-        lat=resolved.get("lat"),
-        lon=resolved.get("lon"),
-        city=resolved.get("city"),
-        street=resolved.get("street"),
-        house=resolved.get("house"),
-        label=resolved.get("text"),
-        flat=flat,
-        entrance=entrance or resolved.get("entrance"),
-        comment=comment,
-        place_id=resolved.get("place_id"),
-        country=resolved.get("country"),
-    )
-    return {
-        "ok": True,
-        "resolved": resolved.get("text"),
-        "location": config.location.to_dict(),
-        "address": config.context["additionalData"],
-    }
+    result = _save_address(resolved, label=resolved.get("text"), flat=flat, entrance=entrance, comment=comment)
+    if result["ok"]:
+        result["resolved"] = resolved.get("text")
+    return result
 
 
 # -- catalog ---------------------------------------------------------------
@@ -417,9 +410,8 @@ async def add_to_cart(
     one. After adding, check the returned cart's `warning` and each item's
     `unavailable_on_depot`; drop any flagged item with update_cart_item(id, 0).
     """
-    _LAST_PREVIEW.clear()  # cart changed; any prior preview is stale
     try:
-        cart = await _with_client(lambda c: c.add_to_cart(product_id, quantity, price=price))
+        cart = await _cart_write(lambda c: c.add_to_cart(product_id, quantity, price=price))
         return {"ok": True, "cart": cart}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
@@ -428,9 +420,8 @@ async def add_to_cart(
 @mcp.tool()
 async def update_cart_item(product_id: str, quantity: int) -> dict[str, Any]:
     """Set the exact quantity of a cart item. quantity=0 removes it. No charge."""
-    _LAST_PREVIEW.clear()
     try:
-        cart = await _with_client(lambda c: c.set_cart_item(product_id, quantity))
+        cart = await _cart_write(lambda c: c.set_cart_item(product_id, quantity))
         return {"ok": True, "cart": cart}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
@@ -439,9 +430,8 @@ async def update_cart_item(product_id: str, quantity: int) -> dict[str, Any]:
 @mcp.tool()
 async def clear_cart() -> dict[str, Any]:
     """Remove everything from the cart. No charge."""
-    _LAST_PREVIEW.clear()
     try:
-        cart = await _with_client(lambda c: c.clear_cart())
+        cart = await _cart_write(lambda c: c.clear_cart())
         return {"ok": True, "cart": cart}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
@@ -462,16 +452,21 @@ async def checkout_preview() -> dict[str, Any]:
     cart (remove/replace those items) and preview again before confirming.
     """
     try:
+        _ensure_idle()
+        _invalidate_preview()
+        version = _checkout_version
         summary = await _with_client(lambda c: c.checkout_preview())
-        _LAST_PREVIEW.clear()
-        _LAST_PREVIEW.update(summary)
-        _LAST_PREVIEW["_ts"] = time.time()
+        if version != _checkout_version:
+            return _err(LavkaError("Checkout changed. Re-run checkout_preview."))
+        preview_id = uuid.uuid4().hex
+        _LAST_PREVIEW.update(summary, _ts=time.time(), preview_id=preview_id)
         return {
             "ok": True,
             "summary": summary,
+            "preview_id": preview_id,
             "next_step": (
-                "Show this total to the user and get an explicit yes. Then call "
-                "confirm_order(confirmed_total=<the total above>)."
+                "Show the address, card and total to the user and get an explicit yes. "
+                "Pass this preview_id and the exact confirmed_total to confirm_order."
             ),
         }
     except Exception as exc:  # noqa: BLE001
@@ -479,11 +474,12 @@ async def checkout_preview() -> dict[str, Any]:
 
 
 @mcp.tool()
-async def confirm_order(confirmed_total: float) -> dict[str, Any]:
+async def confirm_order(confirmed_total: float, preview_id: str) -> dict[str, Any]:
     """Place the order and CHARGE the card. Irreversible — real money.
 
     Call ONLY after checkout_preview was run and the user explicitly said yes to
-    the previewed total. Pass that exact total as confirmed_total. The order is
+    the previewed total. Pass the preview_id from that exact preview and its
+    total as confirmed_total. Never substitute a different preview. The order is
     refused unless: a preview was run recently, confirmed_total matches it, and —
     critically — the live cart still matches the previewed cart at submit time
     (same version and total). If anything drifted, nothing is charged and you
@@ -500,6 +496,8 @@ async def confirm_order(confirmed_total: float) -> dict[str, Any]:
                 "user the total, and confirm before ordering."
             )
         )
+    if not preview_id or preview_id != _LAST_PREVIEW.get("preview_id"):
+        return _err(LavkaError("This checkout preview is no longer current. Preview and confirm again."))
     age = time.time() - float(_LAST_PREVIEW.get("_ts") or 0)
     if age > _PREVIEW_TTL_SECONDS:
         _LAST_PREVIEW.clear()
@@ -523,14 +521,15 @@ async def confirm_order(confirmed_total: float) -> dict[str, Any]:
             )
         )
     expected_version = _LAST_PREVIEW.get("cart_version")
-    # Consume the preview before yielding. A timeout may mean the order already exists.
-    _LAST_PREVIEW.clear()
+    expected_payment = (_LAST_PREVIEW.get("payment_method") or {}).get("id") or ""
+    expected_cart = _LAST_PREVIEW.get("cart_id")
+    if not expected_cart or expected_version is None or not expected_payment:
+        return _err(LavkaError("Incomplete cart or payment information. Re-run checkout_preview."))
     try:
-        # place_order re-reads the cart and aborts (charges nothing) if it drifted
-        # from the previewed total/version.
-        result = await _with_client(
+        result = await _cart_write(
             lambda c: c.place_order(
-                confirmed_total=float(confirmed_total), expected_cart_version=expected_version
+                confirmed_total=float(confirmed_total), expected_cart_version=expected_version,
+                expected_payment_id=expected_payment, expected_cart_id=expected_cart,
             )
         )
         status = result.get("payment_status")
@@ -565,7 +564,7 @@ async def list_payment_methods() -> dict[str, Any]:
     """List the user's saved cards and which is the default. Read-only.
 
     Use a returned `id` with set_payment_method to choose which card an order
-    charges. By default the order uses the account default card.
+    charges. Check checkout_preview for the actual payment method.
     """
     try:
         info = await _with_client(lambda c: c.list_payment_methods())
@@ -577,22 +576,22 @@ async def list_payment_methods() -> dict[str, Any]:
 @mcp.tool()
 async def set_payment_method(card_id: str) -> dict[str, Any]:
     """Choose which saved card orders will charge (persists). Pass an `id` from
-    list_payment_methods. Pass an empty string to revert to the account default.
+    list_payment_methods. An empty string clears the override. Check the card
+    selected automatically by Lavka in checkout_preview before confirming.
     """
     try:
         chosen = None
         if card_id:
             methods = (await _with_client(lambda c: c.list_payment_methods())).get("methods") or []
             chosen = next((m for m in methods if m.get("id") == card_id), None)
-            if not chosen:
-                labels = [f"{m.get('label')} ({m.get('id')})" for m in methods]
-                return _err(ValueError(f"No such card {card_id!r}. You have: {labels}"))
-    except Exception as exc:  # noqa: BLE001
+            if not chosen or not chosen.get("available"):
+                return _err(ValueError("Unknown or unavailable card. Check list_payment_methods."))
+        config = _load()
+        config.context["paymentMethodId"] = card_id
+        _save_choice(config, payment=True)
+    except Exception as exc:
         return _err(exc)
-    config = _load()
-    config.context["paymentMethodId"] = card_id
-    save_config(config)
-    return {"ok": True, "chosen": chosen or "account default"}
+    return {"ok": True, "chosen": chosen or "automatic (check checkout_preview)"}
 
 
 # -- orders ----------------------------------------------------------------
@@ -652,14 +651,17 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", ""}
 
 async def _run_with_login(directory: Path) -> None:
     """Keep the account fixed across tool calls, including preview and submit."""
-    global _browser_transport
+    global _browser_transport, _browser_preferences
+    preferences = Preferences.for_login(directory)
     async with open_session(directory) as transport:
+        _browser_preferences = preferences
         _browser_transport = transport
         try:
             await mcp.run_streamable_http_async()
         finally:
             _browser_transport = None
-            _LAST_PREVIEW.clear()
+            _browser_preferences = None
+            _invalidate_preview()
 
 
 def run() -> None:
