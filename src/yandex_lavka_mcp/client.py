@@ -129,8 +129,9 @@ def _new_idempotency_token() -> str:
 class LavkaClient:
     """Async client. Use as an async context manager."""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._config = config
+        self._transport = transport
         self._base_url = resolve_base_url(config.base_url)
         self._client: httpx.AsyncClient | None = None
 
@@ -140,11 +141,13 @@ class LavkaClient:
         self._trusted_user: str | None = None
         self._session_invalid = False
         headers = dict(_DEFAULT_HEADERS)
-        headers.update((k, v) for k, v in self._config.headers.items() if k.lower() not in _SESSION_HEADERS)
+        if self._transport is None:
+            headers.update((k, v) for k, v in self._config.headers.items() if k.lower() not in _SESSION_HEADERS)
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             headers=headers,
-            cookies=self._config.cookies,
+            cookies=self._config.cookies if self._transport is None else None,
+            transport=self._transport,
             timeout=httpx.Timeout(20.0),
             follow_redirects=False,  # Never forward credentials or replay a submit on 307/308.
         )
@@ -252,7 +255,7 @@ class LavkaClient:
         ):
             raise LavkaAuthError(
                 f"Lavka session is not authorized (HTTP {resp.status_code}). "
-                "Re-capture your Yandex cookies."
+                + ("Renew the server login." if self._transport else "Re-capture your Yandex cookies.")
             )
         if not resp.is_success:
             raise LavkaApiError(

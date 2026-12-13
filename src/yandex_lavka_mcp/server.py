@@ -11,21 +11,28 @@ told to honour; the hard, enforced guarantee is the preview/cart match.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+
+from .browser_session import BrowserTransport, open_session
 
 from .auth import build_token_verifier
 from .client import LavkaClient
 from .config import Config, Location, load_config, save_config
-from .errors import LavkaError
+from .errors import LavkaAuthError, LavkaConfigError, LavkaError
 
 # Host/port only matter for the HTTP transports; harmless for stdio.
 _HOST = os.environ.get("YANDEX_LAVKA_MCP_HOST", "127.0.0.1")
 _PORT = int(os.environ.get("YANDEX_LAVKA_MCP_PORT", "8000"))
 _verifier = build_token_verifier()
+_browser_transport: BrowserTransport | None = None
+_READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
 mcp = FastMCP(
     "yandex-lavka",
@@ -55,7 +62,7 @@ def _err(exc: Exception) -> dict[str, Any]:
 
 async def _with_client(fn, *, require_location: bool = True):
     config = _load()
-    if not config.is_authenticated():
+    if _browser_transport is None and not config.is_authenticated():
         raise LavkaError(
             "Not signed in. Run the one-time cookie capture (see README) and set "
             "your session with the setup tooling first."
@@ -65,26 +72,39 @@ async def _with_client(fn, *, require_location: bool = True):
             "No delivery location set. Use set_delivery_address(\"город, улица, дом\"), "
             "use_address(name), or set_location(lat, lon) first."
         )
-    async with LavkaClient(config) as client:
+    async with LavkaClient(config, transport=_browser_transport) as client:
         return await fn(client)
 
 
 # -- setup / status --------------------------------------------------------
 
 
-@mcp.tool()
-def lavka_status() -> dict[str, Any]:
-    """Show whether the Lavka session and delivery location are configured.
+@mcp.tool(annotations=_READ_ONLY)
+async def lavka_status() -> dict[str, Any]:
+    """Check sign-in and the delivery location. Read-only.
 
-    Read-only. Call this first to check setup before other tools.
+    A history lookup verifies access without returning any orders.
+    authenticated is null if a captcha or network issue prevents verification.
     """
     config = _load()
-    return {
-        "authenticated": config.is_authenticated(),
+    configured = _browser_transport is not None or config.is_authenticated()
+    result = {
+        "session_configured": configured,
+        "authenticated": False,
         "location_set": config.location.is_set(),
         "location": config.location.to_dict() if config.location.is_set() else None,
         "base_url": config.base_url or "default",
     }
+    if configured:
+        try:
+            async with LavkaClient(config, transport=_browser_transport) as client:
+                await client.order_history(limit=1)
+            result["authenticated"] = True
+        except LavkaAuthError as exc:
+            result["error"] = str(exc)
+        except LavkaError as exc:
+            result.update(authenticated=None, error=str(exc))
+    return result
 
 
 @mcp.tool()
@@ -147,7 +167,7 @@ def _apply_address(
     save_config(config)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def list_addresses() -> dict[str, Any]:
     """List your saved Lavka delivery addresses (by name). Read-only.
 
@@ -245,7 +265,7 @@ async def set_delivery_address(
 # -- catalog ---------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def search_products(query: str, limit: int = 20) -> dict[str, Any]:
     """Search the Lavka catalog at the current delivery location. Read-only.
 
@@ -259,7 +279,7 @@ async def search_products(query: str, limit: int = 20) -> dict[str, Any]:
         return _err(exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def get_product(product: str) -> dict[str, Any]:
     """Get price, size, stock, nutrition, ingredients and allergens. Read-only.
 
@@ -293,7 +313,7 @@ async def get_product(product: str) -> dict[str, Any]:
         return _err(exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def list_categories(layout_slug: str = "grocery") -> dict[str, Any]:
     """Browse the Lavka catalog menu: category groups with their categories.
 
@@ -309,7 +329,7 @@ async def list_categories(layout_slug: str = "grocery") -> dict[str, Any]:
         return _err(exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def get_category_group(
     group_id: str, layout_slug: str = "grocery"
 ) -> dict[str, Any]:
@@ -326,7 +346,7 @@ async def get_category_group(
         return _err(exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def get_category_products(
     category_id: str,
     subcategory: str | None = None,
@@ -364,7 +384,7 @@ async def get_category_products(
 # -- cart ------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def view_cart() -> dict[str, Any]:
     """Show the current cart contents and running total. Read-only.
 
@@ -537,7 +557,7 @@ async def cancel_order(order_id: str) -> dict[str, Any]:
         return _err(exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def list_payment_methods() -> dict[str, Any]:
     """List the user's saved cards and which is the default. Read-only.
 
@@ -575,7 +595,7 @@ async def set_payment_method(card_id: str) -> dict[str, Any]:
 # -- orders ----------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def active_orders() -> dict[str, Any]:
     """Currently tracked orders with status and ETA. Read-only.
 
@@ -589,7 +609,7 @@ async def active_orders() -> dict[str, Any]:
         return _err(exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def order_history(limit: int = 20, last_order_id: str | None = None) -> dict[str, Any]:
     """List past orders with items, totals, dates and statuses, newest first. Read-only.
 
@@ -609,7 +629,7 @@ async def order_history(limit: int = 20, last_order_id: str | None = None) -> di
         return _err(exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 async def get_order(order_id: str) -> dict[str, Any]:
     """Get one order with items, totals, currency, address and status. Read-only.
 
@@ -627,6 +647,18 @@ async def get_order(order_id: str) -> dict[str, Any]:
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", ""}
 
 
+async def _run_with_login(directory: Path) -> None:
+    """Keep the account fixed across tool calls, including preview and submit."""
+    global _browser_transport
+    async with open_session(directory) as transport:
+        _browser_transport = transport
+        try:
+            await mcp.run_streamable_http_async()
+        finally:
+            _browser_transport = None
+            _LAST_PREVIEW.clear()
+
+
 def run() -> None:
     # stdio for local clients; streamable-http for a remote (phone/claude.ai) deploy.
     transport = os.environ.get("YANDEX_LAVKA_MCP_TRANSPORT", "stdio")
@@ -642,4 +674,13 @@ def run() -> None:
             "YANDEX_LAVKA_MCP_OAUTH_ISSUER (see README 'Remote deploy'), or set "
             "YANDEX_LAVKA_MCP_ALLOW_INSECURE=1 if it's fronted by your own auth."
         )
-    mcp.run(transport=transport)
+    directory = os.environ.get("YANDEX_LAVKA_MCP_BROWSER_DIR")
+    if directory:
+        if transport != "streamable-http" or not _verifier or not _verifier.allowed_subjects:
+            raise SystemExit("Server login requires streamable HTTP, OAuth and YANDEX_LAVKA_MCP_OAUTH_SUBJECTS.")
+        try:
+            asyncio.run(_run_with_login(Path(directory)))
+        except LavkaConfigError as exc:
+            raise SystemExit(str(exc)) from None
+    else:
+        mcp.run(transport=transport)
