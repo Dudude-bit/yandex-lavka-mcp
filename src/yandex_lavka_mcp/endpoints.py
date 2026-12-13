@@ -27,6 +27,7 @@ DEFAULT_ENDPOINTS: dict[str, dict[str, str]] = {
     # Cart — CONFIRMED
     "cart_get": {"method": "POST", "path": "/api/v1/providers/cart/v1/retrieve"},
     "cart_update": {"method": "POST", "path": "/api/v1/providers/cart/v1/update"},
+    "service_info": {"method": "GET", "path": "/api/v1/providers/v2/service-info"},
     # Checkout — CONFIRMED (page scaffold; order totals come from the cart)
     "checkout_layout": {"method": "POST", "path": "/api/v1/providers/orders/v1/checkout-layout"},
     "set_payment": {"method": "POST", "path": "/api/v1/providers/cart/v1/set-payment"},
@@ -36,12 +37,7 @@ DEFAULT_ENDPOINTS: dict[str, dict[str, str]] = {
     "geo_geocode": {"method": "POST", "path": "/api/v1/providers/geo/v1/geocode"},
     # Orders — CONFIRMED tracking
     "tracked_orders": {"method": "GET", "path": "/api/v1/providers/orders-tracking/v1/tracked-orders"},
-    # Order history — CONFIRMED (verified 2026-11-07 in logged-in Playwright:
-    # the /history page hydrates from POST order-log/v1/retrieve; the old
-    # GET /orders/v1/history/* now returns 404). List and detail share the
-    # endpoint; the list passes range={count, olderThan?}, the detail passes
-    # range={orderId}. userIdentity is not needed: the server scopes history
-    # to the session cookies (verified with and without it).
+    # Since November 2026 both history views use order-log, scoped to the session.
     "order_history": {"method": "POST", "path": "/api/v1/providers/order-log/v1/retrieve"},
     "order_detail": {"method": "POST", "path": "/api/v1/providers/order-log/v1/retrieve"},
     "cancel_order": {"method": "POST", "path": "/api/v1/orders/{orderId}/cancel"},
@@ -52,8 +48,6 @@ DEFAULT_ENDPOINTS: dict[str, dict[str, str]] = {
     "order_create": {"method": "POST", "path": "/api/v1/orders/submit"},
     "payment_status": {"method": "POST", "path": "/api/v1/providers/payments/v1/status"},
     "payment_methods": {"method": "POST", "path": "/api/v1/providers/payments/v1/methods"},
-    # order_cancel path is dynamic (/api/v1/orders/{orderId}/cancel) — built in
-    # client.cancel_order, not via this registry.
 }
 
 

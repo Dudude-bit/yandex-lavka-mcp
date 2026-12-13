@@ -59,6 +59,7 @@ _CSRF_AUTH_PROXY_RE = re.compile(r'"authProxyCsrfToken"\s*:\s*"([^"]+)"')
 _TRUSTED_USER_RE = re.compile(r'"trustedUser"\s*:\s*(true|false)')
 _INVALID_SESSION_RE = re.compile(r'"passportInfo"\s*:\s*\{\s*"status"\s*:\s*"INVALID"')
 _PROXY_COOKIE = "lavka__auth-proxy-ct"
+_SESSION_HEADERS = {"x-csrf-token", "x-csrf-token-bff", "x-grocery-trusted-user"}
 
 
 def _pick(data: dict[str, Any], *keys: str, default: Any = None) -> Any:
@@ -132,13 +133,14 @@ class LavkaClient:
         self._config = config
         self._base_url = resolve_base_url(config.base_url)
         self._client: httpx.AsyncClient | None = None
+
+    async def __aenter__(self) -> "LavkaClient":
         self._csrf_token: str | None = None
         self._csrf_bff: str | None = None
         self._trusted_user: str | None = None
         self._session_invalid = False
-
-    async def __aenter__(self) -> "LavkaClient":
-        headers = {**_DEFAULT_HEADERS, **self._config.headers}
+        headers = dict(_DEFAULT_HEADERS)
+        headers.update((k, v) for k, v in self._config.headers.items() if k.lower() not in _SESSION_HEADERS)
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             headers=headers,
@@ -203,26 +205,31 @@ class LavkaClient:
             for cookie in cookies.jar:
                 if cookie.name == _PROXY_COOKIE and not cookie.is_expired():
                     token = cookie.value
+        if token and not re.fullmatch(r"[!-~]+", token):
+            raise LavkaApiError("Invalid CSRF token response.")
         self._csrf_token = token
         if token:
             cookies.delete(_PROXY_COOKIE)
             cookies.set(_PROXY_COOKIE, token, domain=self._client.base_url.host)
 
-    async def _auth_get(self, path: str) -> httpx.Response:
+    async def _auth_get(self, path: str) -> Any:
         """Fetch a session prerequisite without entering the API retry loop."""
         assert self._client is not None
         try:
             resp = await self._client.get(path, headers=self._lavka_headers() if path != "/" else {})
         except httpx.HTTPError as exc:
             raise LavkaApiError("Network error refreshing the Lavka session.") from exc
+        data = None
+        if path != "/" or resp.content.lstrip().startswith(b"{"):
+            data = self._json_response(resp, path)
         self._check_status(resp, path)
-        return resp
+        return resp.text if path == "/" else data
 
     async def _ensure_csrf(self, *, force: bool = False) -> None:
         """Read both tokens and the trusted-user flag from the same page load."""
         if self._csrf_token and self._csrf_bff and not force:
             return
-        page = (await self._auth_get("/")).text
+        page = await self._auth_get("/")
         proxy = _CSRF_AUTH_PROXY_RE.search(page)
         bff = _CSRF_BFF_RE.search(page)
         trusted = _TRUSTED_USER_RE.search(page)
@@ -233,9 +240,8 @@ class LavkaClient:
 
     async def _refresh_auth_proxy_token(self) -> None:
         """Refresh the proxy token only when Lavka explicitly rejects it."""
-        resp = await self._auth_get("/api/v2/csrf_token")
-        sk = _dig(self._json_response(resp, "csrf_token"), "sk")
-        if not isinstance(sk, str) or not sk.strip():
+        sk = _dig(await self._auth_get("/api/v2/csrf_token"), "sk")
+        if not isinstance(sk, str) or not sk:
             raise LavkaApiError("Invalid CSRF token response.")
         self._set_proxy_token(sk)
 
@@ -259,6 +265,8 @@ class LavkaClient:
         try:
             data = resp.json()
         except ValueError as exc:
+            if not resp.is_success:
+                return None  # Let the HTTP status determine retries and errors.
             raise LavkaApiError(f"Non-JSON response from {name}.") from exc
         if _dig(data, "type") == "captcha":
             raise LavkaApiError(
@@ -309,17 +317,16 @@ class LavkaClient:
                     attempt += 1
                     await asyncio.sleep(_RETRY_BACKOFF_SECONDS * attempt)
                     continue
-                raise LavkaApiError(f"Network error calling {name}: {exc}") from exc
+                raise LavkaApiError(f"Network error calling {name}.") from exc
 
+            data = self._json_response(resp, name)
             if resp.status_code in (401, 403) and not csrf_refreshed and name != "order_create":
                 csrf_refreshed = True
-                try:
-                    error = resp.json()
-                except ValueError:
-                    error = {}
-                if (_dig(error, "code") == "INVALID_CSRF_TOKEN"
-                        or _dig(error, "data", "code") == "INVALID_CSRF_TOKEN"
-                        or _dig(error, "data", "message") == "[Csrf] Invalid token"):
+                if (
+                    _dig(data, "code") == "INVALID_CSRF_TOKEN"
+                    or _dig(data, "data", "code") == "INVALID_CSRF_TOKEN"
+                    or _dig(data, "data", "message") == "[Csrf] Invalid token"
+                ):
                     await self._refresh_auth_proxy_token()
                 else:
                     await self._ensure_csrf(force=True)
@@ -329,7 +336,7 @@ class LavkaClient:
                 await asyncio.sleep(_RETRY_BACKOFF_SECONDS * attempt)
                 continue
             self._check_status(resp, name)
-            return self._json_response(resp, name)
+            return data
 
     # -- trimming ----------------------------------------------------------
 
@@ -536,8 +543,8 @@ class LavkaClient:
                 items = block.get("items")
                 for item in items if isinstance(items, list) else []:
                     text = _dig(item, "text")
-                    if isinstance(text, str) and text.strip():
-                        short = _clean_text(text).strip()
+                    if isinstance(text, str) and (clean := _clean_text(text).strip()):
+                        short = clean
                         break
                 continue
             title = _clean_text(block.get("title")).strip()
@@ -958,9 +965,6 @@ class LavkaClient:
 
     async def _service_info_depot_id(self) -> str | None:
         """Resolve the numeric depot id for the current position (needed by submit)."""
-        if self._client is None:
-            raise LavkaConfigError("Client used outside of an async context.")
-        await self._ensure_csrf()
         pos = self._position().get("location")
         if not pos:
             return None
@@ -970,16 +974,8 @@ class LavkaClient:
             "fallbackCurrencySign": self._ctx("currencySign", "₽"),
             "depotType": self._ctx("depotType", "regular"),
         }
-        resp = await self._client.get(
-            "/api/v1/providers/v2/service-info", params=params, headers=self._lavka_headers()
-        )
-        if resp.status_code >= 400:
-            return None
-        try:
-            data = resp.json()
-        except ValueError:
-            return None
-        return _pick(data, "depotId")
+        data = await self._call("service_info", params=params)
+        return _dig(data, "depotId")
 
     def _submit_position(self, depot_id: str | None) -> dict[str, Any]:
         ad = self._ctx("additionalData") or {}

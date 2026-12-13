@@ -618,7 +618,7 @@ async def test_composition_marks_short_fallback_and_handles_missing_allergens():
     respx.post("https://lavka.yandex.ru/api/v1/providers/v1/product").mock(side_effect=[
         httpx.Response(200, json={"product": {
             "descriptionBlocks": [
-                {"type": "aiIngredients", "items": [{"text": "  "}, {"text": "  Молоко &amp; мёд "}]},
+                {"type": "aiIngredients", "items": [{"text": "  "}, {"text": "&nbsp;"}, {"text": "  Молоко &amp; мёд "}]},
                 {"type": "text", "title": "Бренд ", "value": "<notr>Лавка</notr> &laquo;100&raquo;"},
             ],
             "options": {"attributes": {"mainAllergens": "milk"}},
@@ -654,3 +654,19 @@ async def test_full_composition_uses_card_attribute_in_other_locales():
     assert product["composition_source"] == "full"
     assert product["description_blocks"] == {}
     assert product["allergens"] == []
+
+
+@respx.mock
+async def test_checkout_stops_if_depot_lookup_returns_captcha():
+    _mock_homepage()
+    _order_cart_route()
+    respx.get("https://lavka.yandex.ru/api/v1/providers/v2/service-info").mock(
+        return_value=httpx.Response(200, json={"type": "captcha"}),
+    )
+    submit = respx.post("https://lavka.yandex.ru/api/v1/orders/submit").mock(
+        return_value=httpx.Response(200, json={"data": {"orderId": "test"}}),
+    )
+    async with LavkaClient(_config()) as client:
+        with pytest.raises(LavkaApiError, match="captcha"):
+            await client.place_order(confirmed_total=219, expected_cart_version=3, poll=0)
+    assert not submit.called
