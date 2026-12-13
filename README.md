@@ -112,6 +112,10 @@ python scripts/extract_chrome_cookies.py          # auto-detects your profile
 python scripts/import_cookies.py --header "Session_id=...; yandexuid=...; L=..."
 ```
 
+Keep session values in the `cookies` section of the config. The client manages
+`Cookie`, both CSRF headers and `X-Grocery-Trusted-User` on each session,
+ignoring stale copies in `headers`.
+
 Session cookies expire — re-run when calls start failing with "Lavka session is
 not authorized".
 

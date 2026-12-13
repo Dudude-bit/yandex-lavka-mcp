@@ -117,7 +117,10 @@ async def test_network_failure_while_refreshing_is_an_api_error():
 @respx.mock
 async def test_managed_headers_do_not_fall_back_to_stale_config():
     cfg = config()
-    cfg.headers.update({"x-CsRf-ToKeN-bff": "old", "X-Grocery-Trusted-User": "true", "X-Other": "keep"})
+    cfg.headers.update({
+        "x-CsRf-ToKeN-bff": "old", "X-Grocery-Trusted-User": "true",
+        "coOkie": "Session_id=expired; lavka__auth-proxy-ct=old", "X-Other": "keep",
+    })
     respx.get(HOME).mock(return_value=httpx.Response(200, text='{"authProxyCsrfToken":"current"}'))
     api = respx.post(SEARCH).mock(return_value=httpx.Response(200, json={}))
     async with LavkaClient(cfg) as client:
@@ -125,6 +128,9 @@ async def test_managed_headers_do_not_fall_back_to_stale_config():
     headers = api.calls.last.request.headers
     assert "x-csrf-token-bff" not in headers and "x-grocery-trusted-user" not in headers
     assert headers["x-other"] == "keep"
+    assert "Session_id=fake" in headers["cookie"]
+    assert "lavka__auth-proxy-ct=current" in headers["cookie"]
+    assert "expired" not in headers["cookie"]
 
 
 @respx.mock

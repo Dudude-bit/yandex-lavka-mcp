@@ -59,7 +59,7 @@ _CSRF_AUTH_PROXY_RE = re.compile(r'"authProxyCsrfToken"\s*:\s*"([^"]+)"')
 _TRUSTED_USER_RE = re.compile(r'"trustedUser"\s*:\s*(true|false)')
 _INVALID_SESSION_RE = re.compile(r'"passportInfo"\s*:\s*\{\s*"status"\s*:\s*"INVALID"')
 _PROXY_COOKIE = "lavka__auth-proxy-ct"
-_SESSION_HEADERS = {"x-csrf-token", "x-csrf-token-bff", "x-grocery-trusted-user"}
+_SESSION_HEADERS = {"cookie", "x-csrf-token", "x-csrf-token-bff", "x-grocery-trusted-user"}
 
 
 def _pick(data: dict[str, Any], *keys: str, default: Any = None) -> Any:
